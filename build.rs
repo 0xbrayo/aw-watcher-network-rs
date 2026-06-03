@@ -1,7 +1,13 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=SKIP_WIFI_HELPER");
+
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "macos" {
+        return;
+    }
+
+    if env::var_os("CARGO_FEATURE_MACOS_WIFI_HELPER").is_none() {
         return;
     }
 

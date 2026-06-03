@@ -12,7 +12,9 @@ use std::fs::{create_dir_all, write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -316,8 +318,11 @@ fn get_wifi_ssids() -> Result<(Option<String>, Vec<String>), String> {
 #[cfg(target_os = "macos")]
 fn get_wifi_ssids_macos() -> Result<(Option<String>, Vec<String>), String> {
     // Try the CoreWLAN Swift helper first (the only reliable path on macOS 14+)
-    if let Some(result) = try_wifi_helper() {
-        return Ok(result);
+    #[cfg(feature = "macos-wifi-helper")]
+    {
+        if let Some(result) = try_wifi_helper() {
+            return Ok(result);
+        }
     }
 
     // Legacy fallback: networksetup + airport (both redacted on macOS 14+, but kept
@@ -389,7 +394,7 @@ fn get_wifi_ssids_macos() -> Result<(Option<String>, Vec<String>), String> {
 
 /// Locate `aw-wifi-helper.app`: check the stable user install path first, then
 /// fall back to a bundle alongside the main executable.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
 fn find_wifi_helper_app() -> Option<std::path::PathBuf> {
     // 1. Stable install: ~/Library/Application Support/aw-watcher-network/
     if let Some(home) = std::env::var_os("HOME") {
@@ -417,7 +422,7 @@ fn find_wifi_helper_app() -> Option<std::path::PathBuf> {
 /// directly. This gives the helper a proper user-session context so macOS can
 /// display the Location Services authorization dialog and persist the TCC grant.
 /// The helper writes its JSON result to a temp file (passed as argv[1]).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
 fn try_wifi_helper() -> Option<(Option<String>, Vec<String>)> {
     let app_bundle = find_wifi_helper_app()?;
 
@@ -459,7 +464,7 @@ fn try_wifi_helper() -> Option<(Option<String>, Vec<String>)> {
     parse_wifi_helper_output(&json.ok()?)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
 fn parse_wifi_helper_output(json: &str) -> Option<(Option<String>, Vec<String>)> {
     let v: Value = serde_json::from_str(json.trim()).ok()?;
     let connected = v
