@@ -9,15 +9,15 @@
 # Prerequisites:
 # - aw-server-rust must be installed and running
 # - This watcher must be built and installed
+# - `nc` (netcat), for the readiness check below
 #
 # Installation:
-# 1. Build and install with: make install
-#    This installs both the binary and service file to ~/.local/
-# 2. Enable the service: systemctl --user enable aw-watcher-network.service
-# 3. Start the service: systemctl --user start aw-watcher-network.service
-#
-# For system-wide installation (not recommended for user services):
-#    sudo make install
+#    make install-all
+# which builds and installs the binary to ~/.local/bin (`make install`),
+# installs this file to ~/.config/systemd/user with ExecStart pointing at
+# the binary (`make install-service`), then enables and starts it
+# (`make enable-service`). With another PREFIX, pass the same PREFIX=...
+# to every step. The service is per user: do not run these with sudo.
 #
 # The watcher will automatically start when aw-server is ready and listening on port 5600.
 #
@@ -25,18 +25,19 @@
 [Unit]
 Description=ActivityWatch Network Watcher (Rust)
 Documentation=https://github.com/ActivityWatch/aw-watcher-network-rs
-After=aw-server.service
-Requires=aw-server.service
-# Wait for aw-server to be fully ready and listening on port 5600
-After=network.target
+After=aw-server.service network.target
+# Wants rather than Requires: aw-server may also be run by aw-qt
+Wants=aw-server.service
 
 [Service]
 Type=simple
-ExecStart=aw-watcher-network-rs
+ExecStart=%h/.local/bin/aw-watcher-network-rs
 Restart=on-failure
 RestartSec=10
-# Ensure aw-server is actually listening before starting (timeout after 60 seconds)
-ExecStartPre=/bin/sh -c 'i=0; until nc -z localhost 5600 || [ $i -eq 60 ]; do sleep 1; i=$((i+1)); done; nc -z localhost 5600'
+# Wait for aw-server to be listening on port 5600 (needs `nc`); give up
+# after 60 seconds, and Restart= tries again later
+ExecStartPre=/bin/sh -c 'until nc -z localhost 5600; do sleep 1; done'
+TimeoutStartSec=60
 
 [Install]
 WantedBy=default.target
