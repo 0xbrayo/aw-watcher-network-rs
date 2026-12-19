@@ -1,0 +1,39 @@
+###############################
+# aw-watcher-network.service #
+###############################
+#
+# This service file provides an alternative way to run ActivityWatch watchers
+# without using aw-qt. The recommended approach is to use aw-qt, which manages
+# both the server and watchers automatically.
+#
+# Prerequisites:
+# - aw-server-rust must be installed and running
+# - This watcher must be built and installed
+#
+# Installation:
+#    make install-all
+# which builds and installs the binary to ~/.local/bin (`make install`),
+# installs this file to ~/.config/systemd/user with ExecStart pointing at
+# the binary (`make install-service`), then enables and starts it
+# (`make enable-service`). With another PREFIX, pass the same PREFIX=...
+# to every step. The service is per user: do not run these with sudo.
+#
+# The watcher exits while aw-server is not reachable on port 5600, and
+# Restart= starts it again until the server is up.
+#
+
+[Unit]
+Description=ActivityWatch Network Watcher (Rust)
+Documentation=https://github.com/ActivityWatch/aw-watcher-network-rs
+After=aw-server.service
+# Wants rather than Requires: aw-server may also be run by aw-qt
+Wants=aw-server.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/aw-watcher-network-rs
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

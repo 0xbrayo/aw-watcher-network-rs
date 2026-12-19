@@ -29,6 +29,15 @@ A comprehensive network monitoring watcher for [ActivityWatch](https://activityw
 3. The binary will be available at `target/release/aw-watcher-network-rs`
 4. You can install the binary to your PATH with `cargo install --path .`
 
+On Linux, the Makefile installs it for you:
+
+- `make install` builds and installs the binary to `~/.local/bin`
+  (or `make && sudo make install` for `/usr/local/bin`)
+- `make install-all` also installs, enables and starts a systemd user
+  service, as an alternative to running the watcher from aw-qt
+
+Run `make help` for all targets.
+
 ## Configuration
 
 The watcher can be configured using a TOML configuration file located at:
