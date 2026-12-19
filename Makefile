@@ -29,6 +29,7 @@ else
 	CARGO_FLAGS := --release
 	TARGET_DIR := release
 endif
+BUILT := target/$(TARGET_DIR)/aw-watcher-network-rs
 
 help:
 	@echo "Available targets:"
@@ -49,7 +50,8 @@ help:
 	@echo "Options:"
 	@echo "  RELEASE=false     - Build in debug mode"
 	@echo "  PREFIX=...        - Install somewhere else"
-	@echo "  sudo make install - Install the binary system-wide to /usr/local"
+	@echo "  make && sudo make install"
+	@echo "                    - Install the binary system-wide to /usr/local"
 	@echo "                      (the service targets are per user, run them without sudo)"
 
 all: build
@@ -57,9 +59,14 @@ all: build
 build:
 	cargo build $(CARGO_FLAGS)
 
+# Under sudo, install what was built rather than running cargo as root
+ifeq ($(SUDO_USER),)
 install: build
+endif
+install:
+	@test -f $(BUILT) || { echo "$(BUILT) is missing: run 'make' without sudo first."; exit 1; }
 	mkdir -p $(DESTDIR)$(PREFIX)/bin/
-	install -m 755 target/$(TARGET_DIR)/aw-watcher-network-rs $(DESTDIR)$(BINARY)
+	install -m 755 $(BUILT) $(DESTDIR)$(BINARY)
 	@echo ""
 	@echo "Binary installed to $(DESTDIR)$(BINARY)"
 	@echo ""
