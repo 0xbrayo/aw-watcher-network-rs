@@ -2,6 +2,7 @@
 name = "aw-watcher-network-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 aw-client-rust = { git = "https://github.com/ActivityWatch/aw-server-rust.git", branch = "master" }
