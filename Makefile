@@ -105,9 +105,9 @@ uninstall-service:
 
 enable-service: install-service
 	@echo "Enabling and starting service..."
-	systemctl --user enable --now aw-watcher-network
+	systemctl --user enable --now --no-block aw-watcher-network
 	@echo "Service status:"
-	@systemctl --user status aw-watcher-network --no-pager
+	@systemctl --user status aw-watcher-network --no-pager || true
 
 disable-service:
 	$(require_user)

@@ -9,7 +9,6 @@
 # Prerequisites:
 # - aw-server-rust must be installed and running
 # - This watcher must be built and installed
-# - `nc` (netcat), for the readiness check below
 #
 # Installation:
 #    make install-all
@@ -19,13 +18,14 @@
 # (`make enable-service`). With another PREFIX, pass the same PREFIX=...
 # to every step. The service is per user: do not run these with sudo.
 #
-# The watcher will automatically start when aw-server is ready and listening on port 5600.
+# The watcher exits while aw-server is not reachable on port 5600, and
+# Restart= starts it again until the server is up.
 #
 
 [Unit]
 Description=ActivityWatch Network Watcher (Rust)
 Documentation=https://github.com/ActivityWatch/aw-watcher-network-rs
-After=aw-server.service network.target
+After=aw-server.service
 # Wants rather than Requires: aw-server may also be run by aw-qt
 Wants=aw-server.service
 
@@ -34,10 +34,6 @@ Type=simple
 ExecStart=%h/.local/bin/aw-watcher-network-rs
 Restart=on-failure
 RestartSec=10
-# Wait for aw-server to be listening on port 5600 (needs `nc`); give up
-# after 60 seconds, and Restart= tries again later
-ExecStartPre=/bin/sh -c 'until nc -z localhost 5600; do sleep 1; done'
-TimeoutStartSec=60
 
 [Install]
 WantedBy=default.target
