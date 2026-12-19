@@ -92,7 +92,7 @@ The watcher attempts to establish TCP connections to several reliable DNS server
 The watcher periodically scans for available Wi-Fi networks and identifies your currently connected network using platform-specific native commands:
 
 - **macOS**: Uses `networksetup` to manage Wi-Fi power state and `system_profiler SPAirPortDataType` to scan for networks and identify the connected network, ensuring compatibility with all macOS versions
-- **Linux**: Primarily uses `nmcli` (NetworkManager) with fallback to `iwlist` for broader compatibility across different Linux distributions
+- **Linux**: Uses `nmcli` when NetworkManager is running (with fallback to `iwlist` for the scan); otherwise (e.g. with iwd or wpa_supplicant) `iw dev` gives the connected network and, if iwd is running, `iwctl` lists the networks it has seen
 - **Windows**: Uses `netsh wlan show interfaces` to identify the connected network, and `netsh wlan show networks` to scan for available Wi-Fi networks
 
 If Wi-Fi is disabled, the watcher will:
@@ -119,7 +119,7 @@ Each scan runs in a separate thread from the main connectivity checker, ensuring
 If you encounter issues with Wi-Fi scanning:
 
 - Ensure you have the appropriate permissions to manage network interfaces
-- On Linux, make sure either NetworkManager (`nmcli`) or Wireless Tools (`iwlist`) is installed
+- On Linux, make sure either NetworkManager (`nmcli`) manages the Wi-Fi device or `iw` is installed; without NetworkManager, the list of nearby networks also needs iwd (`iwctl`), otherwise only the connected network is reported
 - On macOS, no additional software is required as the implementation uses built-in system tools
 - On Windows, Wi-Fi scanning uses the `netsh` command which has been part of Windows since Windows Vista. No additional software should not be required.
 

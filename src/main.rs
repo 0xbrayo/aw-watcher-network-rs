@@ -473,6 +473,10 @@ fn parse_wifi_output_macos(output: &str) -> Result<(Option<String>, Vec<String>)
 
 #[cfg(target_os = "linux")]
 fn get_wifi_ssids_linux() -> Result<(Option<String>, Vec<String>), String> {
+    if !nmcli_usable() {
+        return get_wifi_ssids_iw();
+    }
+
     // Check if Wi-Fi is enabled (using nmcli)
     let wifi_status = Command::new("nmcli")
         .args(&["radio", "wifi"])
@@ -522,6 +526,9 @@ fn get_wifi_ssids_linux() -> Result<(Option<String>, Vec<String>), String> {
     let scan_output = Command::new("nmcli")
         .args(&["-t", "device", "wifi", "list"])
         .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .ok_or(())
         .or_else(|_| {
             // Try with iwlist if nmcli fails
             Command::new("iwlist")
@@ -543,6 +550,159 @@ fn get_wifi_ssids_linux() -> Result<(Option<String>, Vec<String>), String> {
     let (_, ssids) = parse_wifi_output_linux(&output_str)?;
 
     Ok((connected_network, ssids))
+}
+
+/// Whether NetworkManager is running and manages a Wi-Fi device, so that
+/// `nmcli` can be asked about it
+#[cfg(target_os = "linux")]
+fn nmcli_usable() -> bool {
+    Command::new("nmcli")
+        .args(["-t", "-f", "TYPE,STATE", "device"])
+        .output()
+        .map(|o| o.status.success() && nmcli_manages_wifi(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false)
+}
+
+/// Parse `nmcli -t -f TYPE,STATE device`: is any Wi-Fi device managed?
+#[cfg(target_os = "linux")]
+fn nmcli_manages_wifi(output: &str) -> bool {
+    output
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(kind, state)| kind == "wifi" && state != "unmanaged")
+}
+
+/// Run a command, killing it if it has not finished within `timeout`.
+/// `iwctl` waits for iwd to appear rather than failing when it is not running.
+#[cfg(target_os = "linux")]
+fn output_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if start.elapsed() < timeout => sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Get Wi-Fi SSIDs without NetworkManager (e.g. with iwd or wpa_supplicant):
+/// `iw dev` gives the connected network, and `iwctl` (if iwd is running)
+/// lists the networks seen in the last scan.
+#[cfg(target_os = "linux")]
+fn get_wifi_ssids_iw() -> Result<(Option<String>, Vec<String>), String> {
+    let output = Command::new("iw")
+        .arg("dev")
+        .output()
+        .map_err(|e| format!("Neither nmcli nor iw is usable: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`iw dev` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let (interfaces, connected) = parse_iw_dev_output(&String::from_utf8_lossy(&output.stdout));
+
+    let mut ssids: HashSet<String> = HashSet::new();
+    for interface in &interfaces {
+        if let Some(o) = output_with_timeout(
+            Command::new("iwctl").args(["station", interface, "get-networks"]),
+            Duration::from_secs(5),
+        ) && o.status.success()
+        {
+            ssids.extend(parse_iwctl_networks(&String::from_utf8_lossy(&o.stdout)));
+        }
+    }
+    if let Some(ssid) = &connected {
+        ssids.insert(ssid.clone());
+    }
+
+    let mut ssids_vec: Vec<String> = ssids.into_iter().collect();
+    ssids_vec.sort();
+    Ok((connected, ssids_vec))
+}
+
+/// Parse `iw dev` output into the managed (client) interfaces and the SSID
+/// of the first connected one; access point and other interfaces are skipped
+#[cfg(target_os = "linux")]
+fn parse_iw_dev_output(output: &str) -> (Vec<String>, Option<String>) {
+    let mut interfaces = Vec::new();
+    let mut connected = None;
+    // (interface name, its ssid, whether it is managed) of the current block
+    let mut block: Option<(String, Option<String>, bool)> = None;
+    let mut finish = |block: Option<(String, Option<String>, bool)>| {
+        if let Some((name, ssid, true)) = block {
+            interfaces.push(name);
+            if connected.is_none() {
+                connected = ssid;
+            }
+        }
+    };
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix("Interface ") {
+            finish(block.take());
+            block = Some((name.trim().to_string(), None, false));
+        } else if line.starts_with("phy#") || line.starts_with("Unnamed/non-netdev") {
+            finish(block.take());
+        } else if let Some((_, ssid, managed)) = block.as_mut() {
+            if let Some(name) = line.strip_prefix("ssid ") {
+                *ssid = Some(unescape_iw_ssid(name)).filter(|s| !s.is_empty());
+            } else if line == "type managed" {
+                *managed = true;
+            }
+        }
+    }
+    finish(block);
+    (interfaces, connected)
+}
+
+/// `iw` prints bytes outside printable ASCII (and some others) as `\xNN`
+#[cfg(target_os = "linux")]
+fn unescape_iw_ssid(escaped: &str) -> String {
+    let mut bytes = Vec::with_capacity(escaped.len());
+    let raw = escaped.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\'
+            && raw.get(i + 1) == Some(&b'x')
+            && let Some(byte) = escaped
+                .get(i + 2..i + 4)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            bytes.push(byte);
+            i += 4;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Parse `iwctl station <interface> get-networks` output into network names
+#[cfg(target_os = "linux")]
+fn parse_iwctl_networks(output: &str) -> Vec<String> {
+    let ansi = Regex::new(r"\x1b\[[0-9;]*m").expect("valid regex");
+    let row = Regex::new(r"^\s*(?:>\s+)?(\S.*?)\s{2,}(?:psk|open|8021x|wep|sae|owe)(?:\s|$)")
+        .expect("valid regex");
+    let clean = ansi.replace_all(output, "");
+    let mut ssids: Vec<String> = clean
+        .lines()
+        .filter_map(|line| row.captures(line).map(|c| c[1].to_string()))
+        .collect();
+    ssids.sort();
+    ssids.dedup();
+    ssids
 }
 
 #[cfg(target_os = "linux")]
@@ -662,4 +822,89 @@ fn parse_wifi_output_windows(output: &str) -> Result<Vec<String>, String> {
     let mut ssids_vec: Vec<String> = ssids.into_iter().collect();
     ssids_vec.sort();
     Ok(ssids_vec)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    const IW_DEV: &str = "phy#0\n\tUnnamed/non-netdev interface\n\t\twdev 0x2\n\t\taddr f8:e4:e3:16:6c:78\n\t\ttype P2P-device\n\tInterface wlan1\n\t\tifindex 3\n\t\twdev 0x1\n\t\taddr f8:e4:e3:16:6c:78\n\t\tssid Rebel-Network\n\t\ttype managed\n\t\tchannel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz\n\t\ttxpower 22.00 dBm\n";
+
+    const IW_DEV_DISCONNECTED: &str =
+        "phy#0\n\tInterface wlan0\n\t\tifindex 3\n\t\twdev 0x1\n\t\ttype managed\n";
+
+    // `iwctl station wlan1 get-networks`, including the ANSI colour codes
+    const IWCTL_NETWORKS: &str = "                               Available networks\x1b[1;90m                              \x1b[0m\n\x1b[90m--------------------------------------------------------------------------------\n\x1b[0m\x1b[1;90m      Network name                      Security            Signal\n\x1b[0m\x1b[90m--------------------------------------------------------------------------------\n\x1b[0m  \x1b[1;90m> \x1b[0m  Rebel-Network                     psk                 ****    \n      Rebel Guest WiFi                  open                ***     \n      eduroam                           8021x               **      \n\n";
+
+    #[test]
+    fn iw_dev_reports_interfaces_and_connected_ssid() {
+        let (interfaces, connected) = parse_iw_dev_output(IW_DEV);
+        assert_eq!(interfaces, vec!["wlan1".to_string()]);
+        assert_eq!(connected, Some("Rebel-Network".to_string()));
+    }
+
+    #[test]
+    fn iw_dev_without_ssid_is_not_connected() {
+        let (interfaces, connected) = parse_iw_dev_output(IW_DEV_DISCONNECTED);
+        assert_eq!(interfaces, vec!["wlan0".to_string()]);
+        assert_eq!(connected, None);
+    }
+
+    #[test]
+    fn iwctl_networks_are_parsed_without_colour_codes() {
+        assert_eq!(
+            parse_iwctl_networks(IWCTL_NETWORKS),
+            vec![
+                "Rebel Guest WiFi".to_string(),
+                "Rebel-Network".to_string(),
+                "eduroam".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn iwctl_without_networks_gives_empty_list() {
+        assert!(parse_iwctl_networks("No networks available\n").is_empty());
+    }
+
+    const IW_DEV_WITH_AP: &str = "phy#1\n\tInterface ap0\n\t\tifindex 5\n\t\tssid MyHotspot\n\t\ttype AP\nphy#0\n\tInterface wlan0\n\t\tifindex 3\n\t\tssid Caf\\xc3\\xa9 Wi-Fi\n\t\ttype managed\n";
+
+    #[test]
+    fn iw_dev_ignores_access_point_interfaces_and_unescapes_ssid() {
+        let (interfaces, connected) = parse_iw_dev_output(IW_DEV_WITH_AP);
+        assert_eq!(interfaces, vec!["wlan0".to_string()]);
+        assert_eq!(connected, Some("Café Wi-Fi".to_string()));
+    }
+
+    #[test]
+    fn nmcli_devices_show_whether_wifi_is_managed() {
+        assert!(nmcli_manages_wifi(
+            "ethernet:connected\nwifi:disconnected\nloopback:unmanaged\n"
+        ));
+        assert!(!nmcli_manages_wifi(
+            "ethernet:connected\nwifi:unmanaged\nwifi-p2p:unmanaged\n"
+        ));
+        assert!(!nmcli_manages_wifi("ethernet:connected\n"));
+    }
+
+    #[test]
+    fn iwctl_row_without_trailing_signal_column_is_parsed() {
+        assert_eq!(
+            parse_iwctl_networks("  > HomeNet                          psk"),
+            vec!["HomeNet".to_string()]
+        );
+    }
+
+    #[test]
+    fn hung_command_is_killed_after_timeout() {
+        let start = Instant::now();
+        assert!(
+            output_with_timeout(Command::new("sleep").arg("10"), Duration::from_millis(200))
+                .is_none()
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let out =
+            output_with_timeout(Command::new("echo").arg("hi"), Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n");
+    }
 }
