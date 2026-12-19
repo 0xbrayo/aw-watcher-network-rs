@@ -12,7 +12,7 @@ A comprehensive network monitoring watcher for [ActivityWatch](https://activityw
 * Identifies and displays your currently connected Wi-Fi network
 * Configurable polling intervals for both network checks and Wi-Fi scans
 * Device-specific buckets with hostname in bucket ID
-* Handles Wi-Fi state (turns on if off, then returns to previous state) on supported platforms
+* Handles Wi-Fi state (turns on if off, then returns to previous state) on supported platforms (on Linux with NetworkManager only)
 * Cross-platform support with native command integration (Windows, macOS, GNU/Linux)
 * Minimizes system impact by managing Wi-Fi resources efficiently
 
@@ -102,6 +102,8 @@ If Wi-Fi is disabled, the watcher will:
 3. Perform the scan (with appropriate timeouts)
 4. Return the Wi-Fi to its original disabled state
 
+On Linux this needs NetworkManager: through `iw`/`iwctl` the watcher leaves the radio alone, and reports no networks while it is off.
+
 This approach ensures accurate network discovery without permanently altering user-configured Wi-Fi settings or causing unexpected battery drain.
 
 The scan results are sent to ActivityWatch as structured events containing:
@@ -120,6 +122,7 @@ If you encounter issues with Wi-Fi scanning:
 
 - Ensure you have the appropriate permissions to manage network interfaces
 - On Linux, make sure either NetworkManager (`nmcli`) manages the Wi-Fi device or `iw` is installed; without NetworkManager, the list of nearby networks also needs iwd (`iwctl`), otherwise only the connected network is reported
+- On Linux with iwd, `iwctl` needs access to iwd over D-Bus, which its default policy usually gives only to root and the `wheel` or `netdev` group; without it, only the connected network is reported
 - On macOS, no additional software is required as the implementation uses built-in system tools
 - On Windows, Wi-Fi scanning uses the `netsh` command which has been part of Windows since Windows Vista. No additional software should not be required.
 
