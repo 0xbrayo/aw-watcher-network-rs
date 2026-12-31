@@ -1,12 +1,16 @@
-use aw_client_rust::blocking::AwClient;
+mod server;
+
+use aw_client_rust::single_instance::SingleInstanceError;
 use aw_models::Event;
 use chrono::{TimeDelta, Utc};
+use clap::Parser;
 use config::{Config, ConfigError, File};
 use dirs::config_dir;
 use hostname::get as get_hostname;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use server::{Cli, Server};
 use std::collections::HashSet;
 use std::fs::{create_dir_all, write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -188,6 +192,11 @@ impl WifiScan {
 }
 
 fn main() {
+    let cli = Cli::parse();
+
+    // The client reports delivery problems (rejected heartbeats, server errors) via `log`
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
     // Load configuration
     let config = match AppConfig::new() {
         Ok(config) => config,
@@ -249,28 +258,40 @@ fn main() {
         println!("Using location bucket ID: {}", location_bucket_id);
     }
 
-    let client = AwClient::new("localhost", 5600, "aw-watcher-network").unwrap();
+    // One connection for all threads: the client allows a single instance per server
+    let server = match Server::connect(cli) {
+        Ok(server) => Arc::new(server),
+        Err(e) => {
+            match e.downcast_ref::<SingleInstanceError>() {
+                Some(SingleInstanceError::AlreadyRunning) => {
+                    eprintln!("aw-watcher-network is already running for this server, exiting")
+                }
+                _ => eprintln!("Error setting up the ActivityWatch client: {}", e),
+            }
+            std::process::exit(1);
+        }
+    };
+    println!("Sending events to {}", server.url());
 
-    // Create or get buckets
-    client
-        .create_bucket_simple(&bucket_id, event_type)
-        .expect("Failed to create network bucket");
-
-    client
-        .create_bucket_simple(&wifi_bucket_id, wifi_event_type)
-        .expect("Failed to create Wi-Fi bucket");
-
+    server.register_bucket(&bucket_id, event_type);
+    server.register_bucket(&wifi_bucket_id, wifi_event_type);
     if track_location {
-        client
-            .create_bucket_simple(&location_bucket_id, location_event_type)
-            .expect("Failed to create location bucket");
+        server.register_bucket(&location_bucket_id, location_event_type);
+    }
+
+    // Don't lose the heartbeats still being merged when asked to stop (Ctrl-C, SIGTERM)
+    let shutdown_server = Arc::clone(&server);
+    if let Err(e) = ctrlc::set_handler(move || {
+        shutdown_server.shutdown();
+        std::process::exit(0);
+    }) {
+        eprintln!("Warning: could not install the shutdown handler: {}", e);
     }
 
     // Start Wi-Fi SSID scanning thread on supported platforms
     {
         let wifi_scan_interval = config.wifi_scan_interval;
-        // Create a new client instance for the WiFi thread since AwClient doesn't implement Clone
-        let wifi_client = AwClient::new("localhost", 5600, "aw-watcher-network").unwrap();
+        let wifi_server = Arc::clone(&server);
         let wifi_bucket = wifi_bucket_id.clone();
 
         let current_ssids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -279,10 +300,7 @@ fn main() {
 
         // The location fix piggybacks on the Wi-Fi scan (one helper invocation
         // gets both), so it's reported from the same thread on the same interval.
-        let location_sink = track_location.then(|| {
-            let location_client = AwClient::new("localhost", 5600, "aw-watcher-network").unwrap();
-            (location_client, location_bucket_id.clone())
-        });
+        let location_bucket = track_location.then(|| location_bucket_id.clone());
         let location_opts = if track_location {
             LocationOptions {
                 enabled: true,
@@ -297,12 +315,12 @@ fn main() {
         thread::spawn(move || {
             wifi_ssid_watcher(
                 wifi_scan_interval,
-                wifi_client,
+                wifi_server,
                 wifi_bucket,
                 current_ssids,
                 location_opts,
                 location_precision,
-                location_sink,
+                location_bucket,
             );
         });
     }
@@ -332,9 +350,9 @@ fn main() {
             data: data_map,
         };
 
-        match client.heartbeat(&bucket_id, &event, polling_interval as f64) {
+        match server.heartbeat(&bucket_id, &event, polling_interval) {
             Ok(_) => (),
-            Err(e) => eprintln!("Error sending heartbeat: {}", e),
+            Err(e) => eprintln!("Error queueing heartbeat: {}", e),
         }
 
         // Calculate how much time has elapsed in this iteration
@@ -380,12 +398,12 @@ fn check_network_connectivity() -> bool {
 #[allow(clippy::too_many_arguments)]
 fn wifi_ssid_watcher(
     scan_interval: u64,
-    client: AwClient,
+    server: Arc<Server>,
     bucket_id: String,
     ssids: Arc<Mutex<Vec<String>>>,
     location_opts: LocationOptions,
     location_precision: u32,
-    location_sink: Option<(AwClient, String)>,
+    location_bucket: Option<String>,
 ) {
     loop {
         // Record the start time of this iteration
@@ -440,15 +458,15 @@ fn wifi_ssid_watcher(
                     data: data_map,
                 };
 
-                match client.heartbeat(&bucket_id, &event, scan_interval as f64) {
+                match server.heartbeat(&bucket_id, &event, scan_interval) {
                     Ok(_) => (),
-                    Err(e) => eprintln!("Error sending Wi-Fi heartbeat: {}", e),
+                    Err(e) => eprintln!("Error queueing Wi-Fi heartbeat: {}", e),
                 }
 
-                if let Some((location_client, location_bucket)) = &location_sink {
+                if let Some(location_bucket) = &location_bucket {
                     match location {
                         Some(fix) => send_location_event(
-                            location_client,
+                            &server,
                             location_bucket,
                             &fix,
                             location_precision,
@@ -491,7 +509,7 @@ fn location_supported() -> bool {
 /// accuracy and altitude change on every fix, which would stop identical
 /// consecutive heartbeats from merging into one event while you sit still.
 fn send_location_event(
-    client: &AwClient,
+    server: &Server,
     bucket_id: &str,
     fix: &LocationFix,
     precision: u32,
@@ -524,8 +542,8 @@ fn send_location_event(
         data: data_map,
     };
 
-    if let Err(e) = client.heartbeat(bucket_id, &event, scan_interval as f64) {
-        eprintln!("Error sending location heartbeat: {}", e);
+    if let Err(e) = server.heartbeat(bucket_id, &event, scan_interval) {
+        eprintln!("Error queueing location heartbeat: {}", e);
     } else if let Some(accuracy) = fix.accuracy {
         println!("Location fix accurate to {:.0}m", accuracy);
     }

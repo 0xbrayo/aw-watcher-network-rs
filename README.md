@@ -8,6 +8,7 @@ A comprehensive network monitoring watcher for [ActivityWatch](https://activityw
 
 * Monitors network connectivity by checking connection to major DNS servers
 * Reports online/offline status to ActivityWatch
+* Keeps recording while the ActivityWatch server is down: events are queued on disk and delivered once it is back
 * Scans and reports available Wi-Fi networks in your area
 * Identifies and displays your currently connected Wi-Fi network
 * Configurable polling intervals for both network checks and Wi-Fi scans
@@ -69,6 +70,22 @@ location_precision = 4
 reverse_geocode = true
 ```
 
+### Server Connection
+
+The server address is read from `aw-client.toml`, the file shared with the other ActivityWatch watchers (in the `aw-client` directory of the ActivityWatch config directory). Without it, the watcher uses `127.0.0.1:5600`. Command-line flags take precedence:
+
+| Flag                | Description                                                                                   |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `--host <HOST>`     | Server hostname                                                                               |
+| `--port <PORT>`     | Server port                                                                                   |
+| `--testing`         | Use the testing server (`[server-testing]` in `aw-client.toml`, port `5666` by default)       |
+| `--protocol <http\|https>` | Use `https` for a server behind a TLS proxy (default `http`)                           |
+| `--api-key <KEY>`   | API key, if the server requires one. Prefer the `AW_API_KEY` environment variable, since flags are visible to other processes |
+
+For a server on the same computer, the API key is picked up from the `aw-server-rust` config automatically. The config is the one of the current ActivityWatch profile: `AW_PROFILE` (which aw-tauri sets for the watchers it starts), or `testing` with `--testing`.
+
+`commit_interval` in `aw-client.toml` sets how many seconds of identical connectivity heartbeats are merged before being sent (default `10`).
+
 ## Usage
 
 Simply run the executable:
@@ -85,7 +102,7 @@ Windows:
 .\aw-watcher-network-rs.exe
 ```
 
-The watcher will start sending network connectivity events to your local ActivityWatch server (ensure your ActivityWatch server is running). Events are stored in the following buckets:
+The watcher will start sending network connectivity events to your ActivityWatch server. If the server isn't running yet, or goes away later, events are stored on disk and sent when it is reachable. Only one watcher can run per server. Events are stored in the following buckets:
 
 - `aw-watcher-network_<hostname>` - Contains online/offline connectivity status
 - `aw-watcher-wifi_<hostname>` - Contains available Wi-Fi networks and signal information
@@ -141,7 +158,7 @@ Coordinates are rounded before being stored, for two reasons: raw fixes jitter b
 
 Notes on privacy and cost:
 
-- Nothing is sent anywhere except your local ActivityWatch server, with one exception: `reverse_geocode = true` passes the coordinates to Apple's geocoding service to resolve a place name. Set it to `false` to keep fixes entirely local.
+- Nothing is sent anywhere except your ActivityWatch server (local unless you configure another one), with one exception: `reverse_geocode = true` passes the coordinates to Apple's geocoding service to resolve a place name. Set it to `false` to keep fixes entirely local.
 - `location_accuracy` controls how hard CoreLocation works for a fix. Coarser settings (`kilometer`, `three_kilometers`) are cheaper on battery and reveal less; `best` engages the highest-precision sources available.
 - If you granted macOS "approximate location" rather than precise, fixes are accurate to roughly 5km and the helper reports `accuracy_authorization: "reduced"`.
 - On other platforms `track_location` is ignored, and the watcher warns on startup if you enable it there.
