@@ -28,6 +28,28 @@ struct AppConfig {
     /// Wi-Fi SSID scanning interval in seconds
     #[serde(default = "default_wifi_scan_interval")]
     wifi_scan_interval: u64,
+
+    /// Record the device's geographic position (macOS only, opt-in).
+    /// Fixes are taken on the Wi-Fi scan interval and stored in their own bucket.
+    #[serde(default)]
+    track_location: bool,
+
+    /// CoreLocation accuracy to request:
+    /// best | ten_meters | hundred_meters | kilometer | three_kilometers.
+    /// Coarser settings are cheaper on battery and reveal less.
+    #[serde(default = "default_location_accuracy")]
+    location_accuracy: String,
+
+    /// Decimal places to keep on stored coordinates. Fewer places both coarsen the
+    /// data and let a stationary device's heartbeats merge into one event instead
+    /// of one per scan. 4 ≈ 11m, 3 ≈ 110m, 2 ≈ 1.1km.
+    #[serde(default = "default_location_precision")]
+    location_precision: u32,
+
+    /// Resolve coordinates to a place name via CoreLocation's geocoder.
+    /// This sends the coordinates to Apple; set to false to keep fixes local.
+    #[serde(default = "default_reverse_geocode")]
+    reverse_geocode: bool,
 }
 
 fn default_polling_interval() -> u64 {
@@ -38,11 +60,27 @@ fn default_wifi_scan_interval() -> u64 {
     300 // 5 minutes
 }
 
+fn default_location_accuracy() -> String {
+    "hundred_meters".to_string()
+}
+
+fn default_location_precision() -> u32 {
+    4
+}
+
+fn default_reverse_geocode() -> bool {
+    true
+}
+
 impl AppConfig {
     fn new() -> Result<Self, ConfigError> {
         let default_config = Self {
             polling_interval: default_polling_interval(),
             wifi_scan_interval: default_wifi_scan_interval(),
+            track_location: false,
+            location_accuracy: default_location_accuracy(),
+            location_precision: default_location_precision(),
+            reverse_geocode: default_reverse_geocode(),
         };
 
         // Get the configuration directory
@@ -83,6 +121,72 @@ impl AppConfig {
     }
 }
 
+/// What to ask the platform helper for when it takes a Wi-Fi scan.
+/// The fields are only read by the macOS helper path; elsewhere they're inert.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "macos-wifi-helper")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone)]
+struct LocationOptions {
+    enabled: bool,
+    accuracy: String,
+    reverse_geocode: bool,
+}
+
+impl LocationOptions {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            accuracy: default_location_accuracy(),
+            reverse_geocode: false,
+        }
+    }
+}
+
+/// A single position fix, as reported by the platform's location service.
+#[derive(Debug, Clone)]
+struct LocationFix {
+    latitude: f64,
+    longitude: f64,
+    /// Horizontal accuracy in meters, when the platform reports one.
+    accuracy: Option<f64>,
+    /// Human-readable place name, when reverse geocoding succeeded.
+    place: Option<String>,
+    country: Option<String>,
+}
+
+impl LocationFix {
+    /// Round coordinates to `precision` decimal places. Raw fixes jitter by a few
+    /// meters even when the device is still, which would defeat heartbeat merging
+    /// and store a needlessly precise trail.
+    fn rounded(&self, precision: u32) -> (f64, f64) {
+        let factor = 10_f64.powi(precision as i32);
+        (
+            (self.latitude * factor).round() / factor,
+            (self.longitude * factor).round() / factor,
+        )
+    }
+}
+
+/// Result of one Wi-Fi scan, plus the location fix taken alongside it (macOS only).
+#[derive(Debug, Clone)]
+struct WifiScan {
+    connected: Option<String>,
+    networks: Vec<String>,
+    location: Option<LocationFix>,
+}
+
+impl WifiScan {
+    fn from_networks((connected, networks): (Option<String>, Vec<String>)) -> Self {
+        Self {
+            connected,
+            networks,
+            location: None,
+        }
+    }
+}
+
 fn main() {
     // Load configuration
     let config = match AppConfig::new() {
@@ -93,6 +197,10 @@ fn main() {
             AppConfig {
                 polling_interval: default_polling_interval(),
                 wifi_scan_interval: default_wifi_scan_interval(),
+                track_location: false,
+                location_accuracy: default_location_accuracy(),
+                location_precision: default_location_precision(),
+                reverse_geocode: default_reverse_geocode(),
             }
         }
     };
@@ -107,8 +215,19 @@ fn main() {
 
     let bucket_id = format!("aw-watcher-network_{}", hostname);
     let wifi_bucket_id = format!("aw-watcher-wifi_{}", hostname);
+    let location_bucket_id = format!("aw-watcher-location_{}", hostname);
     let event_type = "network-status";
     let wifi_event_type = "wifi-status";
+    let location_event_type = "location";
+
+    // Location is served by the macOS CoreLocation helper; there's no equivalent
+    // backend on the other platforms yet.
+    let track_location = config.track_location && location_supported();
+    if config.track_location && !track_location {
+        eprintln!(
+            "Warning: track_location is enabled but location tracking is only available on macOS with the `macos-wifi-helper` feature — ignoring"
+        );
+    }
 
     println!(
         "Starting aw-watcher-network-rs with polling interval of {} seconds",
@@ -120,6 +239,15 @@ fn main() {
     );
     println!("Using bucket ID: {}", bucket_id);
     println!("Using Wi-Fi bucket ID: {}", wifi_bucket_id);
+    if track_location {
+        println!(
+            "Location tracking enabled ({} accuracy, {} decimal places, reverse geocoding {})",
+            config.location_accuracy,
+            config.location_precision,
+            if config.reverse_geocode { "on" } else { "off" }
+        );
+        println!("Using location bucket ID: {}", location_bucket_id);
+    }
 
     let client = AwClient::new("localhost", 5600, "aw-watcher-network").unwrap();
 
@@ -132,6 +260,12 @@ fn main() {
         .create_bucket_simple(&wifi_bucket_id, wifi_event_type)
         .expect("Failed to create Wi-Fi bucket");
 
+    if track_location {
+        client
+            .create_bucket_simple(&location_bucket_id, location_event_type)
+            .expect("Failed to create location bucket");
+    }
+
     // Start Wi-Fi SSID scanning thread on supported platforms
     {
         let wifi_scan_interval = config.wifi_scan_interval;
@@ -143,8 +277,33 @@ fn main() {
         // Uncomment this line if you need to access SSIDs from the main thread
         // let ssids_for_main = Arc::clone(&current_ssids);
 
+        // The location fix piggybacks on the Wi-Fi scan (one helper invocation
+        // gets both), so it's reported from the same thread on the same interval.
+        let location_sink = track_location.then(|| {
+            let location_client = AwClient::new("localhost", 5600, "aw-watcher-network").unwrap();
+            (location_client, location_bucket_id.clone())
+        });
+        let location_opts = if track_location {
+            LocationOptions {
+                enabled: true,
+                accuracy: config.location_accuracy.clone(),
+                reverse_geocode: config.reverse_geocode,
+            }
+        } else {
+            LocationOptions::disabled()
+        };
+        let location_precision = config.location_precision;
+
         thread::spawn(move || {
-            wifi_ssid_watcher(wifi_scan_interval, wifi_client, wifi_bucket, current_ssids);
+            wifi_ssid_watcher(
+                wifi_scan_interval,
+                wifi_client,
+                wifi_bucket,
+                current_ssids,
+                location_opts,
+                location_precision,
+                location_sink,
+            );
         });
     }
 
@@ -218,19 +377,29 @@ fn check_network_connectivity() -> bool {
 }
 
 /// Function to watch for Wi-Fi SSIDs in a separate thread
+#[allow(clippy::too_many_arguments)]
 fn wifi_ssid_watcher(
     scan_interval: u64,
     client: AwClient,
     bucket_id: String,
     ssids: Arc<Mutex<Vec<String>>>,
+    location_opts: LocationOptions,
+    location_precision: u32,
+    location_sink: Option<(AwClient, String)>,
 ) {
     loop {
         // Record the start time of this iteration
         let loop_start = Instant::now();
 
         // Get current Wi-Fi SSIDs
-        match get_wifi_ssids() {
-            Ok((connected_ssid, detected_ssids)) => {
+        match get_wifi_ssids(&location_opts) {
+            Ok(scan) => {
+                let WifiScan {
+                    connected: connected_ssid,
+                    networks: detected_ssids,
+                    location,
+                } = scan;
+
                 // Update the shared SSID list
                 let mut ssids_guard = ssids.lock().unwrap();
                 *ssids_guard = detected_ssids.clone();
@@ -275,6 +444,19 @@ fn wifi_ssid_watcher(
                     Ok(_) => (),
                     Err(e) => eprintln!("Error sending Wi-Fi heartbeat: {}", e),
                 }
+
+                if let Some((location_client, location_bucket)) = &location_sink {
+                    match location {
+                        Some(fix) => send_location_event(
+                            location_client,
+                            location_bucket,
+                            &fix,
+                            location_precision,
+                            scan_interval,
+                        ),
+                        None => eprintln!("No location fix available for this scan"),
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("Error scanning Wi-Fi networks: {}", e);
@@ -298,35 +480,92 @@ fn wifi_ssid_watcher(
     }
 }
 
-/// Get available Wi-Fi SSIDs using platform-specific commands
-fn get_wifi_ssids() -> Result<(Option<String>, Vec<String>), String> {
+/// Whether this build can produce a location fix at all.
+fn location_supported() -> bool {
+    cfg!(all(target_os = "macos", feature = "macos-wifi-helper"))
+}
+
+/// Send a position fix to the location bucket.
+///
+/// Only the rounded coordinates and the place name go into the event: the raw
+/// accuracy and altitude change on every fix, which would stop identical
+/// consecutive heartbeats from merging into one event while you sit still.
+fn send_location_event(
+    client: &AwClient,
+    bucket_id: &str,
+    fix: &LocationFix,
+    precision: u32,
+    scan_interval: u64,
+) {
+    let (latitude, longitude) = fix.rounded(precision);
+
+    let title = fix.place.clone().unwrap_or_else(|| {
+        format!(
+            "{:.*}, {:.*}",
+            precision as usize, latitude, precision as usize, longitude
+        )
+    });
+
+    let mut data_map = Map::new();
+    data_map.insert("title".to_string(), Value::String(title));
+    data_map.insert("latitude".to_string(), Value::from(latitude));
+    data_map.insert("longitude".to_string(), Value::from(longitude));
+    if let Some(place) = &fix.place {
+        data_map.insert("place".to_string(), Value::String(place.clone()));
+    }
+    if let Some(country) = &fix.country {
+        data_map.insert("country".to_string(), Value::String(country.clone()));
+    }
+
+    let event = Event {
+        id: None,
+        timestamp: Utc::now(),
+        duration: TimeDelta::seconds(scan_interval as i64),
+        data: data_map,
+    };
+
+    if let Err(e) = client.heartbeat(bucket_id, &event, scan_interval as f64) {
+        eprintln!("Error sending location heartbeat: {}", e);
+    } else if let Some(accuracy) = fix.accuracy {
+        println!("Location fix accurate to {:.0}m", accuracy);
+    }
+}
+
+/// Get available Wi-Fi SSIDs (and, on macOS, a location fix) using platform-specific commands
+fn get_wifi_ssids(location_opts: &LocationOptions) -> Result<WifiScan, String> {
     #[cfg(target_os = "macos")]
     {
-        get_wifi_ssids_macos()
+        get_wifi_ssids_macos(location_opts)
     }
 
     #[cfg(target_os = "linux")]
     {
-        get_wifi_ssids_linux()
+        let _ = location_opts;
+        get_wifi_ssids_linux().map(WifiScan::from_networks)
     }
     #[cfg(target_os = "windows")]
     {
-        get_wifi_ssids_windows()
+        let _ = location_opts;
+        get_wifi_ssids_windows().map(WifiScan::from_networks)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn get_wifi_ssids_macos() -> Result<(Option<String>, Vec<String>), String> {
-    // Try the CoreWLAN Swift helper first (the only reliable path on macOS 14+)
+fn get_wifi_ssids_macos(location_opts: &LocationOptions) -> Result<WifiScan, String> {
+    // Try the CoreWLAN/CoreLocation Swift helper first (the only reliable path on
+    // macOS 14+, and the only one that can produce a location fix)
     #[cfg(feature = "macos-wifi-helper")]
     {
-        if let Some(result) = try_wifi_helper() {
-            return Ok(result);
+        if let Some(scan) = try_wifi_helper(location_opts) {
+            return Ok(scan);
         }
     }
 
     // Legacy fallback: networksetup + airport (both redacted on macOS 14+, but kept
-    // for older systems or when the helper hasn't been built)
+    // for older systems or when the helper hasn't been built). No location here —
+    // there is no way to reach CoreLocation without the helper bundle.
+    let _ = location_opts;
+
     let wifi_device = get_macos_wifi_device()?;
 
     let wifi_status = Command::new("networksetup")
@@ -389,7 +628,7 @@ fn get_wifi_ssids_macos() -> Result<(Option<String>, Vec<String>), String> {
             .ok();
     }
 
-    Ok((connected_ssid, ssids))
+    Ok(WifiScan::from_networks((connected_ssid, ssids)))
 }
 
 /// Locate `aw-wifi-helper.app`: check the stable user install path first, then
@@ -416,24 +655,36 @@ fn find_wifi_helper_app() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Call the bundled Swift CoreWLAN helper via `open -W` and parse its JSON output.
+/// Call the bundled Swift CoreWLAN/CoreLocation helper via `open -W` and parse its
+/// JSON output.
 ///
 /// We launch through LaunchServices (`open -W`) rather than executing the binary
 /// directly. This gives the helper a proper user-session context so macOS can
 /// display the Location Services authorization dialog and persist the TCC grant.
-/// The helper writes its JSON result to a temp file (passed as argv[1]).
+/// The helper writes its JSON result to a temp file (passed as argv[1]); any
+/// further arguments select the optional location fix.
 #[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
-fn try_wifi_helper() -> Option<(Option<String>, Vec<String>)> {
+fn try_wifi_helper(location_opts: &LocationOptions) -> Option<WifiScan> {
     let app_bundle = find_wifi_helper_app()?;
 
     // Temp file for the helper to write its JSON output into
     let tmp_out = std::env::temp_dir().join(format!("aw-wifi-{}.json", std::process::id()));
 
+    let mut helper_args: Vec<String> = Vec::new();
+    if location_opts.enabled {
+        helper_args.push("--location".to_string());
+        helper_args.push("--accuracy".to_string());
+        helper_args.push(location_opts.accuracy.clone());
+        if !location_opts.reverse_geocode {
+            helper_args.push("--no-reverse-geocode".to_string());
+        }
+    }
+
     let (tx, rx) = mpsc::channel();
     let bundle = app_bundle.clone();
     let tmp = tmp_out.clone();
     thread::spawn(move || {
-        // `open -W -F <app> --args <output_path>`
+        // `open -W -F <app> --args <output_path> [helper flags]`
         //   -W: wait for the app to quit before returning
         //   -F: always open a fresh instance (don't reuse a running one)
         let result = Command::new("open")
@@ -441,6 +692,7 @@ fn try_wifi_helper() -> Option<(Option<String>, Vec<String>)> {
             .arg(&bundle)
             .arg("--args")
             .arg(&tmp)
+            .args(&helper_args)
             .output();
         let _ = tx.send(result);
     });
@@ -465,7 +717,7 @@ fn try_wifi_helper() -> Option<(Option<String>, Vec<String>)> {
 }
 
 #[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
-fn parse_wifi_helper_output(json: &str) -> Option<(Option<String>, Vec<String>)> {
+fn parse_wifi_helper_output(json: &str) -> Option<WifiScan> {
     let v: Value = serde_json::from_str(json.trim()).ok()?;
     let connected = v
         .get("connected")
@@ -483,7 +735,34 @@ fn parse_wifi_helper_output(json: &str) -> Option<(Option<String>, Vec<String>)>
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Some((connected, networks))
+
+    Some(WifiScan {
+        connected,
+        networks,
+        location: v.get("location").and_then(parse_location_fix),
+    })
+}
+
+/// Parse the `location` object emitted by the Swift helper. Absent, null, or
+/// missing coordinates all mean "no fix this round", which is not an error —
+/// the helper reports the Wi-Fi scan either way.
+#[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
+fn parse_location_fix(value: &Value) -> Option<LocationFix> {
+    let obj = value.as_object()?;
+    let string_field = |key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    };
+
+    Some(LocationFix {
+        latitude: obj.get("latitude")?.as_f64()?,
+        longitude: obj.get("longitude")?.as_f64()?,
+        accuracy: obj.get("accuracy").and_then(|v| v.as_f64()),
+        place: string_field("place"),
+        country: string_field("country"),
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -752,4 +1031,76 @@ fn parse_wifi_output_windows(output: &str) -> Result<Vec<String>, String> {
     let mut ssids_vec: Vec<String> = ssids.into_iter().collect();
     ssids_vec.sort();
     Ok(ssids_vec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fix(latitude: f64, longitude: f64) -> LocationFix {
+        LocationFix {
+            latitude,
+            longitude,
+            accuracy: None,
+            place: None,
+            country: None,
+        }
+    }
+
+    #[test]
+    fn rounds_coordinates_to_requested_precision() {
+        let f = fix(-0.365_291_7, 35.933_688_2);
+        assert_eq!(f.rounded(4), (-0.3653, 35.9337));
+        assert_eq!(f.rounded(2), (-0.37, 35.93));
+        assert_eq!(f.rounded(0), (-0.0, 36.0));
+    }
+
+    #[test]
+    fn nearby_fixes_collapse_to_the_same_rounded_point() {
+        // ~2m apart: identical event data, so the heartbeats merge into one event.
+        assert_eq!(
+            fix(-0.365_291, 35.933_688).rounded(3),
+            fix(-0.365_311, 35.933_699).rounded(3)
+        );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
+    #[test]
+    fn parses_helper_output_with_location() {
+        let json = r#"{
+            "connected": "HomeNet",
+            "networks": ["HomeNet", "Neighbour"],
+            "location": {
+                "latitude": -0.3652917,
+                "longitude": 35.9336882,
+                "accuracy": 35,
+                "accuracy_authorization": "full",
+                "place": "Egerton, Nakuru, Kenya",
+                "country": "Kenya"
+            }
+        }"#;
+
+        let scan = parse_wifi_helper_output(json).expect("should parse");
+        assert_eq!(scan.connected.as_deref(), Some("HomeNet"));
+        assert_eq!(scan.networks.len(), 2);
+
+        let location = scan.location.expect("location should be present");
+        assert_eq!(location.accuracy, Some(35.0));
+        assert_eq!(location.place.as_deref(), Some("Egerton, Nakuru, Kenya"));
+        assert_eq!(location.rounded(4), (-0.3653, 35.9337));
+    }
+
+    #[cfg(all(target_os = "macos", feature = "macos-wifi-helper"))]
+    #[test]
+    fn parses_helper_output_without_location() {
+        // Both the pre-location output shape and an explicit null must be accepted.
+        for json in [
+            r#"{"connected": "HomeNet", "networks": ["HomeNet"]}"#,
+            r#"{"connected": "HomeNet", "networks": ["HomeNet"], "location": null}"#,
+            r#"{"connected": null, "networks": [], "location": {"accuracy": 35}}"#,
+        ] {
+            let scan = parse_wifi_helper_output(json).expect("should parse");
+            assert!(scan.location.is_none(), "unexpected fix from: {json}");
+        }
+    }
 }

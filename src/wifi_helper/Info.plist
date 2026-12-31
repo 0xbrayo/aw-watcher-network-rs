@@ -19,6 +19,6 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>aw-watcher-network needs location access to read Wi-Fi network names (SSIDs). This is required by macOS privacy policy since macOS 14.</string>
+    <string>aw-watcher-network needs location access to read Wi-Fi network names (SSIDs), which macOS has required since macOS 14, and — if you enable track_location in its config — to record your position alongside your activity data.</string>
 </dict>
 </plist>
